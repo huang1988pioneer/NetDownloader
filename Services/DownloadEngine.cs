@@ -499,6 +499,11 @@ public sealed class DownloadEngine
     private async Task DownloadSingleStreamAsync(CancellationToken token)
     {
         var segment = _item.Segments[0];
+        if (!_item.SupportsResume)
+        {
+            segment.Downloaded = _item.DownloadedBytes = 0;
+            _fileStream?.SetLength(0);
+        }
         var from = segment.Downloaded;
 
         using var request = new HttpRequestMessage(HttpMethod.Get, _item.Url);
