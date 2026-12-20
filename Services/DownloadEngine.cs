@@ -1,38 +1,63 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http.Headers;
 using NetDownloader.Models;
 
 namespace NetDownloader.Services;
 
-/// <summary>
-/// Multi-connection HTTP downloader with Range-based resume support.
-/// Partial content is written to a .part file; segment offsets are tracked for pause/resume.
-/// </summary>
 public sealed class DownloadEngine
 {
-    private const int SpeedSampleIntervalMilliseconds = 750;
-    private const double SpeedSmoothingFactor = 0.35;
-
+    private const int MaxAttempts = 3;
+    private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(45);
     private static readonly HttpClient SharedHttp = CreateHttpClient();
 
-    private readonly DownloadItem _item;
-    private CancellationTokenSource? _cts;
+    public DownloadItem Item { get; }
+    private readonly ResumeStore _store;
+    private readonly HttpClient _client;
     private readonly object _writeLock = new();
+    private readonly Stopwatch _speedWatch = new();
+    private CancellationTokenSource? _cts;
     private FileStream? _fileStream;
-    private long _sessionBytes;
     private long _lastSave;
+    private long _lastSpeedSampleBytes;
+    private long _lastWrite;
+    private double _currentSpeed;
+
     public string? SaveError { get; private set; }
+    public double CurrentSpeedBytesPerSec =>
+        Environment.TickCount64 - _lastWrite < 3000 ? _currentSpeed : 0;
+
+    public event Action<DownloadItem, double>? ProgressChanged;
+    public event Action<DownloadItem>? StatusChanged;
+
+    public DownloadEngine(DownloadItem item, ResumeStore? store = null, HttpClient? client = null)
+    {
+        Item = item;
+        _store = store ?? ResumeStore.Default;
+        _client = client ?? SharedHttp;
+    }
+
+    private static HttpClient CreateHttpClient()
+    {
+        var client = new HttpClient(new HttpClientHandler { MaxAutomaticRedirections = 10 })
+        {
+            // Only time out idle connections, not the whole download.
+            Timeout = IdleTimeout
+        };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("NetDownloader/1.1");
+        return client;
+    }
 
     public void SaveProgress()
     {
         lock (_writeLock)
         {
+            _lastSave = Environment.TickCount64;
             try
             {
                 _fileStream?.Flush(true);
-                ResumeStore.Save(_item);
+                _store.Save(Item);
                 SaveError = null;
-                _lastSave = Environment.TickCount64;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -40,589 +65,316 @@ public sealed class DownloadEngine
             }
         }
     }
-    private readonly Stopwatch _speedWatch = new();
-    private long _lastSpeedSampleBytes;
-    private double _currentSpeed;
-
-    public event Action<DownloadItem, double>? ProgressChanged;
-    public event Action<DownloadItem>? StatusChanged;
-
-    public DownloadEngine(DownloadItem item)
-    {
-        _item = item;
-    }
-
-    public double CurrentSpeedBytesPerSec => _currentSpeed;
-
-    private static HttpClient CreateHttpClient()
-    {
-        var handler = new HttpClientHandler
-        {
-            AllowAutoRedirect = true,
-            MaxAutomaticRedirections = 10
-        };
-        var client = new HttpClient(handler)
-        {
-            Timeout = Timeout.InfiniteTimeSpan
-        };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd(
-            "NetDownloader/1.0 (Avalonia; +https://github.com/local/NetDownloader)");
-        return client;
-    }
 
     public async Task StartAsync(CancellationToken externalToken = default)
     {
-        if (_item.Status == DownloadStatus.Completed)
-            return;
-
-        _cts = CancellationTokenSource.CreateLinkedTokenSource(externalToken);
-        var token = _cts.Token;
+        if (Item.Status == DownloadStatus.Completed || _cts != null) return;
+        using var source = CancellationTokenSource.CreateLinkedTokenSource(externalToken);
+        _cts = source;
+        var token = source.Token;
+        Item.ManuallyPaused = false;
+        Item.ErrorMessage = null;
+        SetStatus(DownloadStatus.Connecting);
 
         try
         {
-            SetStatus(DownloadStatus.Connecting);
-            _item.ManuallyPaused = false;
-            SaveProgress();
-
-            await ProbeAndPrepareAsync(token).ConfigureAwait(false);
-
-            EnsureTempFile();
-            OpenFileStream();
-            SaveProgress();
-
-            SetStatus(DownloadStatus.Downloading);
-            _sessionBytes = 0;
-            _speedWatch.Restart();
-            _lastSpeedSampleBytes = _item.DownloadedBytes;
-
-            if (_item.SupportsResume && _item.Segments.Count > 1)
-            {
-                await DownloadMultiSegmentAsync(token).ConfigureAwait(false);
-            }
-            else
-            {
-                await DownloadSingleStreamAsync(token).ConfigureAwait(false);
-            }
-
+            // Keep checkpoints and disk I/O off the UI thread, including at startup.
+            await Task.Run(() => DownloadAsync(token), token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
-
-            CloseFileStream();
             FinalizeFile();
-            _item.DownloadedBytes = _item.TotalBytes > 0 ? _item.TotalBytes : _item.DownloadedBytes;
-            _item.CompletedAt = DateTime.Now;
+            Item.CompletedAt = DateTime.Now;
             SetStatus(DownloadStatus.Completed);
-            RaiseProgress();
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            CloseFileStream();
-            if (_item.Status != DownloadStatus.Paused && _item.Status != DownloadStatus.Cancelled)
-                SetStatus(DownloadStatus.Paused);
-            RaiseProgress();
+            if (Item.Status != DownloadStatus.Cancelled) SetStatus(DownloadStatus.Paused);
         }
         catch (Exception ex)
         {
-            CloseFileStream();
-            _item.ErrorMessage = ex.Message;
+            Item.ErrorMessage = ex is OperationCanceledException ? "連線逾時，請重試。" : ex.Message;
             SetStatus(DownloadStatus.Failed);
-            RaiseProgress();
         }
         finally
         {
-            SaveProgress();
             _speedWatch.Stop();
-            _cts?.Dispose();
+            SaveProgress();
             _cts = null;
+            ProgressChanged?.Invoke(Item, _currentSpeed);
         }
     }
 
     public void Pause(bool forShutdown = false)
     {
-        if (_item.Status is not (DownloadStatus.Downloading or DownloadStatus.Connecting or DownloadStatus.Queued))
-            return;
-
-        _item.ManuallyPaused = !forShutdown;
+        if (Item.Status is not (DownloadStatus.Downloading or DownloadStatus.Connecting)) return;
+        Item.ManuallyPaused = !forShutdown;
         SetStatus(DownloadStatus.Paused);
-        try { _cts?.Cancel(); } catch { /* ignore */ }
+        CancelCurrentRequest();
     }
 
     public void Cancel()
     {
         SetStatus(DownloadStatus.Cancelled);
-        try { _cts?.Cancel(); } catch { /* ignore */ }
+        CancelCurrentRequest();
     }
 
-    private async Task ProbeAndPrepareAsync(CancellationToken token)
+    private void CancelCurrentRequest()
     {
-        // Fresh start or incomplete metadata: probe server.
-        if (_item.TotalBytes <= 0 || _item.Segments.Count == 0)
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Head, _item.Url);
-            using var response = await SendWithGetFallbackAsync(request, token).ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
-
-            _item.TotalBytes = response.Content.Headers.ContentLength ?? 0;
-            _item.ETag = response.Headers.ETag?.Tag;
-            _item.LastModified = response.Content.Headers.LastModified?.ToString("R");
-
-            var acceptRanges = response.Headers.AcceptRanges;
-            _item.SupportsResume = acceptRanges.Any(r =>
-                r.Equals("bytes", StringComparison.OrdinalIgnoreCase));
-
-            // Some servers omit Accept-Ranges on HEAD; try a tiny range GET.
-            if (!_item.SupportsResume && _item.TotalBytes > 0)
-            {
-                _item.SupportsResume = await ProbeRangeSupportAsync(token).ConfigureAwait(false);
-            }
-
-            if (string.IsNullOrWhiteSpace(_item.FileName))
-                _item.FileName = ResolveFileName(response);
-
-            EnsurePaths();
-            InitSegments();
-        }
-        else
-        {
-            EnsurePaths();
-            // Existing job: keep segments; optionally re-check that the resource still matches.
-            if (_item.SupportsResume && _item.DownloadedBytes > 0)
-            {
-                var file = new FileInfo(_item.TempFilePath);
-                var stillValid = file.Exists && file.Length == _item.TotalBytes &&
-                    await ValidateRemoteAsync(token).ConfigureAwait(false);
-                if (!stillValid)
-                {
-                    // Resource changed — restart cleanly.
-                    ResetPartialData();
-                    _item.TotalBytes = 0;
-                    await ProbeAndPrepareAsync(token).ConfigureAwait(false);
-                    return;
-                }
-            }
-
-            if (_item.Segments.Count == 0)
-                InitSegments();
-        }
-
-        // Recalculate downloaded from segments / temp file.
-        if (_item.Segments.Count > 0)
-            _item.DownloadedBytes = _item.Segments.Sum(s => s.Downloaded);
+        try { _cts?.Cancel(); }
+        catch (ObjectDisposedException) { /* A concurrent transfer just finished. */ }
     }
 
-    private async Task<HttpResponseMessage> SendWithGetFallbackAsync(
-        HttpRequestMessage headRequest, CancellationToken token)
+    public void Remove()
     {
-        try
-        {
-            var headResponse = await SharedHttp.SendAsync(
-                headRequest, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-
-            // Some hosts reject HEAD.
-            if ((int)headResponse.StatusCode is 405 or 501 or 403)
-            {
-                headResponse.Dispose();
-                using var getRequest = new HttpRequestMessage(HttpMethod.Get, _item.Url);
-                getRequest.Headers.Range = new RangeHeaderValue(0, 0);
-                return await SharedHttp.SendAsync(
-                    getRequest, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-            }
-
-            return headResponse;
-        }
-        catch
-        {
-            using var getRequest = new HttpRequestMessage(HttpMethod.Get, _item.Url);
-            getRequest.Headers.Range = new RangeHeaderValue(0, 0);
-            return await SharedHttp.SendAsync(
-                getRequest, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-        }
+        if (_cts != null) throw new InvalidOperationException("任務仍在執行中。");
+        _store.Remove(Item);
     }
 
-    private async Task<bool> ProbeRangeSupportAsync(CancellationToken token)
+    private async Task DownloadAsync(CancellationToken token)
     {
-        try
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Get, _item.Url);
-            request.Headers.Range = new RangeHeaderValue(0, 0);
-            using var response = await SharedHttp.SendAsync(
-                request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-            return response.StatusCode == System.Net.HttpStatusCode.PartialContent ||
-                   response.Content.Headers.ContentRange is not null;
-        }
-        catch
-        {
-            return false;
-        }
-    }
+        SaveProgress();
+        // A one-byte GET tests actual Range support. If ignored, consume this same
+        // response as the full download, even when the size is unknown.
+        using var probe = await ProbeAsync(token).ConfigureAwait(false);
+        probe.EnsureSuccessStatusCode();
+        var partial = probe.StatusCode == HttpStatusCode.PartialContent;
+        var range = probe.Content.Headers.ContentRange;
+        if (partial && (range is not { From: 0, To: 0, Length: > 0 } ||
+            !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase) ||
+            probe.Content.Headers.ContentLength is > 1))
+            throw new IOException("伺服器未提供有效的檔案範圍。");
+        if (!partial && (probe.StatusCode != HttpStatusCode.OK || range != null))
+            throw new IOException("伺服器未提供完整的檔案。");
 
-    private async Task<bool> ValidateRemoteAsync(CancellationToken token)
-    {
-        try
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Head, _item.Url);
-            using var response = await SharedHttp.SendAsync(
-                request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-                return true; // Don't wipe data on transient probe failure.
+        var length = partial ? range!.Length!.Value : probe.Content.Headers.ContentLength ?? 0;
+        var tag = probe.Headers.ETag?.ToString();
+        var modified = probe.Content.Headers.LastModified?.ToString("R");
+        if (string.IsNullOrWhiteSpace(Item.FileName))
+            Item.FileName = ResolveFileName(probe);
 
-            var length = response.Content.Headers.ContentLength;
-            if (length is > 0 && _item.TotalBytes > 0 && length != _item.TotalBytes)
-                return false;
-
-            if (_item.LastModified != null && response.Content.Headers.LastModified is { } modified &&
-                modified.ToString("R") != _item.LastModified) return false;
-            var etag = response.Headers.ETag?.Tag;
-            if (!string.IsNullOrEmpty(_item.ETag) && !string.IsNullOrEmpty(etag) &&
-                !string.Equals(_item.ETag, etag, StringComparison.Ordinal))
-                return false;
-
-            return true;
-        }
-        catch
-        {
-            return true;
-        }
-    }
-
-    private void InitSegments()
-    {
-        _item.Segments.Clear();
-
-        if (!_item.SupportsResume || _item.TotalBytes <= 0)
-        {
-            // Single stream, unknown or no range.
-            _item.ConnectionCount = 1;
-            _item.Segments.Add(new DownloadSegment
-            {
-                Index = 0,
-                Start = 0,
-                End = _item.TotalBytes > 0 ? _item.TotalBytes - 1 : long.MaxValue - 1,
-                Downloaded = 0
-            });
-            return;
-        }
-
-        var connections = Math.Clamp(_item.ConnectionCount, 1, 16);
-        // Small files: one connection is enough.
-        if (_item.TotalBytes < 1 * 1024 * 1024)
-            connections = 1;
-
-        _item.ConnectionCount = connections;
-        var chunk = _item.TotalBytes / connections;
-
-        for (var i = 0; i < connections; i++)
-        {
-            var start = i * chunk;
-            var end = i == connections - 1 ? _item.TotalBytes - 1 : start + chunk - 1;
-            _item.Segments.Add(new DownloadSegment
-            {
-                Index = i,
-                Start = start,
-                End = end,
-                Downloaded = 0
-            });
-        }
-    }
-
-    private void ResetPartialData()
-    {
-        CloseFileStream();
-        if (File.Exists(_item.TempFilePath))
-        {
-            try { File.Delete(_item.TempFilePath); } catch { /* ignore */ }
-        }
-
-        _item.DownloadedBytes = 0;
-        _item.Segments.Clear();
-        _item.ErrorMessage = null;
-    }
-
-    private void EnsurePaths()
-    {
-        if (string.IsNullOrWhiteSpace(_item.SavePath))
-        {
-            _item.SavePath = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "Downloads");
-        }
-
-        Directory.CreateDirectory(_item.SavePath);
-
-        if (string.IsNullOrWhiteSpace(_item.FileName))
-            _item.FileName = "download.bin";
-
-        // Sanitize file name.
-        foreach (var c in Path.GetInvalidFileNameChars())
-            _item.FileName = _item.FileName.Replace(c, '_');
-
-        if (string.IsNullOrWhiteSpace(_item.TempFilePath))
-        {
-            _item.TempFilePath = Path.Combine(_item.SavePath, _item.FileName + ".part");
-        }
-    }
-
-    private string ResolveFileName(HttpResponseMessage response)
-    {
-        var cd = response.Content.Headers.ContentDisposition;
-        if (!string.IsNullOrWhiteSpace(cd?.FileNameStar))
-            return cd.FileNameStar.Trim('"');
-        if (!string.IsNullOrWhiteSpace(cd?.FileName))
-            return cd.FileName.Trim('"');
-
-        try
-        {
-            var uri = new Uri(_item.Url);
-            var name = Path.GetFileName(uri.LocalPath);
-            if (!string.IsNullOrWhiteSpace(name))
-                return Uri.UnescapeDataString(name);
-        }
-        catch { /* ignore */ }
-
-        return $"download_{_item.Id:N}.bin";
-    }
-
-    private void EnsureTempFile()
-    {
         EnsurePaths();
-        if (!File.Exists(_item.TempFilePath))
-        {
-            using var fs = new FileStream(
-                _item.TempFilePath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            if (_item.TotalBytes > 0)
-            {
-                // Pre-allocate when size is known (sparse-friendly on NTFS).
-                try { fs.SetLength(_item.TotalBytes); } catch { /* ignore if not supported */ }
-            }
-        }
-        else if (_item.TotalBytes > 0)
-        {
-            try
-            {
-                using var fs = new FileStream(
-                    _item.TempFilePath, FileMode.Open, FileAccess.Write, FileShare.None);
-                if (fs.Length < _item.TotalBytes)
-                    fs.SetLength(_item.TotalBytes);
-            }
-            catch { /* ignore */ }
-        }
-    }
+        var resume = partial && Item.SupportsResume && Item.TotalBytes == length &&
+            Item.ETag == tag && Item.LastModified == modified && ValidSegments(length);
+        token.ThrowIfCancellationRequested();
 
-    private void OpenFileStream()
-    {
-        _fileStream = new FileStream(
-            _item.TempFilePath,
-            FileMode.Open,
-            FileAccess.ReadWrite,
-            FileShare.Read,
-            bufferSize: 1024 * 128,
-            FileOptions.Asynchronous | FileOptions.RandomAccess);
-    }
-
-    private void CloseFileStream()
-    {
+        using var file = new FileStream(Item.TempFilePath, FileMode.OpenOrCreate, FileAccess.ReadWrite,
+            FileShare.Read, 64 * 1024, FileOptions.RandomAccess);
+        _fileStream = file;
         try
         {
-            _fileStream?.Flush(true);
-            _fileStream?.Dispose();
+            Item.SupportsResume = partial;
+            Item.TotalBytes = length;
+            Item.ETag = tag;
+            Item.LastModified = modified;
+            if (!resume || file.Length != length)
+            {
+                InitSegments();
+                Item.DownloadedBytes = 0;
+                SaveProgress();
+                file.SetLength(0);
+                if (partial) file.SetLength(length);
+            }
+
+            Item.DownloadedBytes = Item.Segments.Sum(s => s.Downloaded);
+            SaveProgress();
+            token.ThrowIfCancellationRequested();
+            SetStatus(DownloadStatus.Downloading);
+            _lastSpeedSampleBytes = Item.DownloadedBytes;
+            _speedWatch.Restart();
+
+            if (partial)
+            {
+                probe.Dispose();
+                await Task.WhenAll(Item.Segments.Where(s => !s.IsComplete)
+                    .Select(segment => DownloadRangeAsync(segment, token))).ConfigureAwait(false);
+            }
+            else
+            {
+                await CopyAsync(probe, Item.Segments[0], token).ConfigureAwait(false);
+                if (probe.Content.Headers.ContentLength == null) Item.TotalBytes = Item.DownloadedBytes;
+            }
+
+            token.ThrowIfCancellationRequested();
+            if (Item.DownloadedBytes != Item.TotalBytes || file.Length != Item.TotalBytes)
+                throw new IOException("下載長度與原始檔案不符，請重試。");
+            file.Flush(true);
         }
-        catch { /* ignore */ }
         finally
         {
             _fileStream = null;
         }
     }
 
-    private void FinalizeFile()
+    private async Task<HttpResponseMessage> ProbeAsync(CancellationToken token)
     {
-        var finalPath = _item.FinalFilePath;
-        if (File.Exists(finalPath))
+        using var request = new HttpRequestMessage(HttpMethod.Get, Item.Url);
+        request.Headers.Range = new RangeHeaderValue(0, 0);
+        var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
+            .ConfigureAwait(false);
+        // Includes empty files (416) and origins that reject the Range header.
+        if ((int)response.StatusCode is not (400 or 403 or 405 or 416 or 501)) return response;
+
+        response.Dispose();
+        return await _client.GetAsync(Item.Url, HttpCompletionOption.ResponseHeadersRead, token)
+            .ConfigureAwait(false);
+    }
+
+    private bool ValidSegments(long length)
+    {
+        long next = 0;
+        foreach (var segment in Item.Segments)
         {
-            var dir = Path.GetDirectoryName(finalPath)!;
-            var name = Path.GetFileNameWithoutExtension(finalPath);
-            var ext = Path.GetExtension(finalPath);
-            var i = 1;
-            string candidate;
-            do
-            {
-                candidate = Path.Combine(dir, $"{name} ({i}){ext}");
-                i++;
-            } while (File.Exists(candidate));
-            finalPath = candidate;
-            _item.FileName = Path.GetFileName(finalPath);
+            if (segment.Start != next || segment.End < next || segment.End >= length ||
+                segment.Downloaded < 0 || segment.Downloaded > segment.Length) return false;
+            next = segment.End + 1;
         }
-
-        File.Move(_item.TempFilePath, finalPath, overwrite: false);
-        _item.TempFilePath = string.Empty;
+        return next == length;
     }
 
-    private async Task DownloadMultiSegmentAsync(CancellationToken token)
+    private void InitSegments()
     {
-        var tasks = _item.Segments
-            .Where(s => !s.IsComplete)
-            .Select(s => DownloadSegmentAsync(s, token))
-            .ToArray();
-
-        if (tasks.Length == 0)
-            return;
-
-        await Task.WhenAll(tasks).ConfigureAwait(false);
+        Item.Segments.Clear();
+        var count = Item.SupportsResume && Item.TotalBytes >= 1024 * 1024
+            ? Math.Clamp(Item.ConnectionCount, 1, 16) : 1;
+        var chunk = Item.TotalBytes / count;
+        for (var i = 0; i < count; i++)
+        {
+            long end = i == count - 1 ? Item.TotalBytes - 1 : (i + 1) * chunk - 1;
+            Item.Segments.Add(new DownloadSegment
+            {
+                Index = i, Start = i * chunk, End = end < 0 ? long.MaxValue - 1 : end
+            });
+        }
     }
 
-    private void ValidateRange(HttpResponseMessage response, long from, long to)
+    private async Task DownloadRangeAsync(DownloadSegment segment, CancellationToken token)
     {
-        var range = response.Content.Headers.ContentRange;
-        if (response.StatusCode != System.Net.HttpStatusCode.PartialContent ||
-            range?.From != from || range.To != to || range.Length != _item.TotalBytes ||
-            (_item.ETag != null && response.Headers.ETag is { } tag && tag.Tag != _item.ETag))
-            throw new IOException("伺服器回傳的檔案範圍或版本不符，已停止續傳。");
+        for (var attempt = 1; ; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            var from = segment.Start + segment.Downloaded;
+            using var request = new HttpRequestMessage(HttpMethod.Get, Item.Url);
+            request.Headers.Range = new RangeHeaderValue(from, segment.End);
+            if (EntityTagHeaderValue.TryParse(Item.ETag, out var etag) && !etag.IsWeak)
+                request.Headers.IfRange = new RangeConditionHeaderValue(etag);
+            else if (DateTimeOffset.TryParse(Item.LastModified, out var date))
+                request.Headers.IfRange = new RangeConditionHeaderValue(date);
+
+            try
+            {
+                using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
+                    .ConfigureAwait(false);
+                response.EnsureSuccessStatusCode();
+                var range = response.Content.Headers.ContentRange;
+                if (response.StatusCode != HttpStatusCode.PartialContent ||
+                    range == null || !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase) ||
+                    range.From != from || range.To != segment.End || range.Length != Item.TotalBytes ||
+                    (response.Content.Headers.ContentLength is long length && length != segment.Remaining) ||
+                    (Item.ETag != null && response.Headers.ETag is { } tag && tag.ToString() != Item.ETag) ||
+                    (Item.LastModified != null && response.Content.Headers.LastModified is { } last &&
+                     last.ToString("R") != Item.LastModified))
+                    throw new InvalidDataException("伺服器回傳的檔案範圍或版本已改變，請重試。");
+
+                await CopyAsync(response, segment, token).ConfigureAwait(false);
+                if (segment.IsComplete) return;
+                throw new EndOfStreamException("下載提前中斷，請重試。");
+            }
+            catch (Exception ex) when (attempt < MaxAttempts && !token.IsCancellationRequested &&
+                ex is EndOfStreamException or HttpIOException or OperationCanceledException or
+                HttpRequestException { StatusCode: null or HttpStatusCode.RequestTimeout or
+                    HttpStatusCode.TooManyRequests or >= HttpStatusCode.InternalServerError })
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(500 * attempt), token).ConfigureAwait(false);
+            }
+        }
     }
 
-    private async Task DownloadSegmentAsync(DownloadSegment segment, CancellationToken token)
+    private async Task CopyAsync(HttpResponseMessage response, DownloadSegment segment, CancellationToken token)
     {
+        await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var buffer = new byte[64 * 1024];
         while (!segment.IsComplete)
         {
             token.ThrowIfCancellationRequested();
-
-            var from = segment.Start + segment.Downloaded;
-            var to = segment.End;
-
-            using var request = new HttpRequestMessage(HttpMethod.Get, _item.Url);
-            request.Headers.Range = new RangeHeaderValue(from, to);
-
-            using var response = await SharedHttp.SendAsync(
-                request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-
-            response.EnsureSuccessStatusCode();
-            ValidateRange(response, from, to);
-
-            await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-            var buffer = new byte[1024 * 64];
-
-            while (segment.Downloaded < segment.Length)
+            idle.CancelAfter(IdleTimeout);
+            var count = (int)Math.Min(buffer.Length, segment.Remaining);
+            var read = await stream.ReadAsync(buffer.AsMemory(0, count), idle.Token).ConfigureAwait(false);
+            if (read == 0) break;
+            // For a chunked 206, verify EOF before committing the final bytes to a checkpoint.
+            if (read == segment.Remaining && response.Content.Headers.ContentLength == null)
             {
-                token.ThrowIfCancellationRequested();
-
-                var toRead = (int)Math.Min(buffer.Length, segment.Remaining);
-                var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), token).ConfigureAwait(false);
-                if (read == 0)
-                    break;
-
-                await WriteAtAsync(segment, buffer, read, token).ConfigureAwait(false);
+                idle.CancelAfter(IdleTimeout);
+                if (await stream.ReadAsync(new byte[1], idle.Token).ConfigureAwait(false) != 0)
+                    throw new InvalidDataException("伺服器傳回的資料超出指定範圍。");
             }
-
-            // If connection dropped mid-segment, loop continues and re-requests remaining range.
-            if (!segment.IsComplete)
-            {
-                await Task.Delay(500, token).ConfigureAwait(false);
-            }
-        }
-    }
-
-    private async Task DownloadSingleStreamAsync(CancellationToken token)
-    {
-        var segment = _item.Segments[0];
-        if (!_item.SupportsResume)
-        {
-            segment.Downloaded = _item.DownloadedBytes = 0;
-            _fileStream?.SetLength(0);
-        }
-        if (segment.IsComplete) return;
-        var from = segment.Downloaded;
-
-        using var request = new HttpRequestMessage(HttpMethod.Get, _item.Url);
-        if (_item.SupportsResume && from > 0)
-            request.Headers.Range = new RangeHeaderValue(from, null);
-
-        using var response = await SharedHttp.SendAsync(
-            request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-
-        response.EnsureSuccessStatusCode();
-        if (from > 0) ValidateRange(response, from, segment.End);
-
-        if (_item.TotalBytes <= 0 && response.Content.Headers.ContentLength is { } len)
-        {
-            // If we resumed, ContentLength is remaining; adjust.
-            _item.TotalBytes = from > 0 && response.StatusCode == System.Net.HttpStatusCode.PartialContent
-                ? from + len
-                : len;
-            segment.End = _item.TotalBytes - 1;
-            if (_fileStream is not null && _fileStream.Length < _item.TotalBytes)
-            {
-                try { _fileStream.SetLength(_item.TotalBytes); } catch { /* ignore */ }
-            }
-        }
-
-        await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-        var buffer = new byte[1024 * 64];
-
-        while (true)
-        {
-            token.ThrowIfCancellationRequested();
-            var read = await stream.ReadAsync(buffer, token).ConfigureAwait(false);
-            if (read == 0)
-                break;
-
-            await WriteAtAsync(segment, buffer, read, token).ConfigureAwait(false);
-        }
-
-        if (_item.TotalBytes <= 0)
-            _item.TotalBytes = segment.Downloaded;
-        else if (segment.Downloaded != _item.TotalBytes)
-            throw new IOException("檔案長度不符，請重試。");
-    }
-
-    private async Task WriteAtAsync(DownloadSegment segment, byte[] buffer, int count, CancellationToken token)
-    {
-        // Serialize writes to the shared temp file.
-        var stream = _fileStream ?? throw new InvalidOperationException("File stream is not open.");
-        // FileStream is not fully thread-safe for concurrent Seek+Write; lock.
-        // Use Task.Run-free approach with Monitor.
-        await Task.Run(() =>
-        {
             lock (_writeLock)
             {
-                stream.Position = segment.Start + segment.Downloaded;
-                stream.Write(buffer, 0, count);
-                segment.Downloaded += count;
-                _sessionBytes += count;
-                UpdateTotalsAndProgress();
-                if (Environment.TickCount64 - _lastSave >= 3000) SaveProgress();
-            }
-        }, token).ConfigureAwait(false);
-    }
-
-    private void UpdateTotalsAndProgress()
-    {
-        _item.DownloadedBytes = _item.Segments.Sum(s => s.Downloaded);
-
-        // Refresh at a readable cadence and smooth short-lived network bursts so the
-        // displayed speed and ETA remain stable instead of jumping on every buffer write.
-        if (_speedWatch.ElapsedMilliseconds >= SpeedSampleIntervalMilliseconds)
-        {
-            var elapsed = _speedWatch.Elapsed.TotalSeconds;
-            if (elapsed > 0)
-            {
-                var delta = _item.DownloadedBytes - _lastSpeedSampleBytes;
-                var instantaneousSpeed = delta / elapsed;
-                _currentSpeed = _currentSpeed <= 0
-                    ? instantaneousSpeed
-                    : _currentSpeed + (instantaneousSpeed - _currentSpeed) * SpeedSmoothingFactor;
-                _lastSpeedSampleBytes = _item.DownloadedBytes;
-                _speedWatch.Restart();
-
-                RaiseProgress();
+                token.ThrowIfCancellationRequested();
+                _fileStream!.Position = segment.Start + segment.Downloaded;
+                _fileStream.Write(buffer, 0, read);
+                segment.Downloaded += read;
+                Item.DownloadedBytes += read;
+                _lastWrite = Environment.TickCount64;
+                if (_lastWrite - _lastSave >= 3000) SaveProgress();
+                if (_speedWatch.ElapsedMilliseconds >= 750)
+                {
+                    var speed = (Item.DownloadedBytes - _lastSpeedSampleBytes) / _speedWatch.Elapsed.TotalSeconds;
+                    _currentSpeed = _currentSpeed <= 0 ? speed : _currentSpeed * 0.65 + speed * 0.35;
+                    _lastSpeedSampleBytes = Item.DownloadedBytes;
+                    _speedWatch.Restart();
+                    ProgressChanged?.Invoke(Item, _currentSpeed);
+                }
             }
         }
     }
 
-    private void RaiseProgress() => ProgressChanged?.Invoke(_item, _currentSpeed);
+    private void EnsurePaths()
+    {
+        Directory.CreateDirectory(Item.SavePath);
+        if (string.IsNullOrWhiteSpace(Item.FileName) || Item.FileName is "." or "..")
+            Item.FileName = "download.bin";
+        foreach (var c in Path.GetInvalidFileNameChars())
+            Item.FileName = Item.FileName.Replace(c, '_');
+        if (string.IsNullOrWhiteSpace(Item.TempFilePath))
+            Item.TempFilePath = Path.Combine(Item.SavePath, $"{Item.Id:N}.part");
+    }
+
+    private string ResolveFileName(HttpResponseMessage response)
+    {
+        var cd = response.Content.Headers.ContentDisposition;
+        var name = cd?.FileNameStar ?? cd?.FileName;
+        if (!string.IsNullOrWhiteSpace(name)) return name.Trim('"');
+        var uri = response.RequestMessage?.RequestUri ?? new Uri(Item.Url);
+        name = Path.GetFileName(uri.LocalPath);
+        return string.IsNullOrWhiteSpace(name) ? $"download_{Item.Id:N}.bin" : name;
+    }
+
+    private void FinalizeFile()
+    {
+        var name = Path.GetFileNameWithoutExtension(Item.FileName);
+        var ext = Path.GetExtension(Item.FileName);
+        for (var suffix = 0; ; suffix++)
+        {
+            var target = suffix == 0 ? Item.FinalFilePath :
+                Path.Combine(Item.SavePath, $"{name} ({suffix}){ext}");
+            try
+            {
+                File.Move(Item.TempFilePath, target, overwrite: false);
+                Item.FileName = Path.GetFileName(target);
+                Item.TempFilePath = "";
+                return;
+            }
+            catch (IOException) when (File.Exists(target) || Directory.Exists(target))
+            {
+                // A concurrent download may have just claimed this name.
+            }
+        }
+    }
 
     private void SetStatus(DownloadStatus status)
     {
-        if (status != DownloadStatus.Downloading)
-            _currentSpeed = 0;
-
-        _item.Status = status;
-        StatusChanged?.Invoke(_item);
+        if (status != DownloadStatus.Downloading) _currentSpeed = 0;
+        Item.Status = status;
+        StatusChanged?.Invoke(Item);
     }
 }

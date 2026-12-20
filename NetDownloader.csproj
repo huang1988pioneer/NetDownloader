@@ -7,6 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Remove="Tests/**/*.cs"/>
     <AvaloniaResource Include="Assets/App.png"/>
     <PackageReference Include="Avalonia.Desktop" Version="11.3.23"/>
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.23"/>

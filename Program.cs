@@ -12,6 +12,7 @@ public class App : Application
 
     public override void Initialize()
     {
+        Name = "NetDownloader";
         RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Light;
         Styles.Add(new FluentTheme());
     }
