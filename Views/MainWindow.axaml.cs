@@ -28,6 +28,7 @@ public partial class MainWindow : Window
             var transfer = new Transfer(item);
             transfers.Add(transfer);
             Rows.Children.Add(transfer.Card);
+            if (item.ShouldAutoResume) transfer.Start();
         }
         Refresh();
         timer.Start();
@@ -39,7 +40,7 @@ public partial class MainWindow : Window
             if (closing) return;
             closing = true;
             IsEnabled = false;
-            foreach (var transfer in transfers) transfer.Stop();
+            foreach (var transfer in transfers) transfer.Stop(forShutdown: true);
             await Task.Yield();
             await Task.WhenAll(transfers.Select(t => t.Running));
             Close();
@@ -161,9 +162,9 @@ public partial class MainWindow : Window
             action.IsEnabled = false;
         }
 
-        public void Stop()
+        public void Stop(bool forShutdown = false)
         {
-            if (!running.IsCompleted) engine.Pause();
+            if (!running.IsCompleted) engine.Pause(forShutdown);
         }
 
         public void Update(int filter)

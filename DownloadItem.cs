@@ -22,6 +22,9 @@ public sealed class DownloadItem
     public long DownloadedBytes, TotalBytes;
     public DateTime? CompletedAt;
     public bool SupportsResume;
+    public bool ManuallyPaused;
+    public bool ShouldAutoResume => !ManuallyPaused && Status is
+        DownloadStatus.Connecting or DownloadStatus.Downloading or DownloadStatus.Paused or DownloadStatus.Failed;
     public DownloadStatus Status;
     public List<DownloadSegment> Segments { get; init; } = [];
 }

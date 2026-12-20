@@ -81,6 +81,8 @@ public sealed class DownloadEngine
         try
         {
             SetStatus(DownloadStatus.Connecting);
+            _item.ManuallyPaused = false;
+            SaveProgress();
 
             await ProbeAndPrepareAsync(token).ConfigureAwait(false);
 
@@ -134,11 +136,12 @@ public sealed class DownloadEngine
         }
     }
 
-    public void Pause()
+    public void Pause(bool forShutdown = false)
     {
         if (_item.Status is not (DownloadStatus.Downloading or DownloadStatus.Connecting or DownloadStatus.Queued))
             return;
 
+        _item.ManuallyPaused = !forShutdown;
         SetStatus(DownloadStatus.Paused);
         try { _cts?.Cancel(); } catch { /* ignore */ }
     }

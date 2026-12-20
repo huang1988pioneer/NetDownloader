@@ -37,7 +37,6 @@ public static class ResumeStore
             catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { continue; }
             if (item == null || item.Segments == null || item.Status == DownloadStatus.Completed) continue;
             item.DownloadedBytes = item.Segments.Sum(s => s.Downloaded);
-            if (item.Status != DownloadStatus.Queued) item.Status = DownloadStatus.Paused;
             yield return item;
         }
     }
