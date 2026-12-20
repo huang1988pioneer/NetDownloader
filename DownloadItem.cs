@@ -13,7 +13,7 @@ public sealed class DownloadSegment
 
 public sealed class DownloadItem
 {
-    public Guid Id { get; } = Guid.NewGuid();
+    public Guid Id { get; init; } = Guid.NewGuid();
     public required string Url, SavePath, FileName;
     public string TempFilePath = "";
     public string FinalFilePath => Path.Combine(SavePath, FileName);
@@ -23,5 +23,5 @@ public sealed class DownloadItem
     public DateTime? CompletedAt;
     public bool SupportsResume;
     public DownloadStatus Status;
-    public List<DownloadSegment> Segments { get; } = [];
+    public List<DownloadSegment> Segments { get; init; } = [];
 }

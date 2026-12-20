@@ -20,6 +20,26 @@ public sealed class DownloadEngine
     private readonly object _writeLock = new();
     private FileStream? _fileStream;
     private long _sessionBytes;
+    private long _lastSave;
+    public string? SaveError { get; private set; }
+
+    public void SaveProgress()
+    {
+        lock (_writeLock)
+        {
+            try
+            {
+                _fileStream?.Flush(true);
+                ResumeStore.Save(_item);
+                SaveError = null;
+                _lastSave = Environment.TickCount64;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                SaveError = "無法儲存續傳進度：" + ex.Message;
+            }
+        }
+    }
     private readonly Stopwatch _speedWatch = new();
     private long _lastSpeedSampleBytes;
     private double _currentSpeed;
@@ -66,6 +86,7 @@ public sealed class DownloadEngine
 
             EnsureTempFile();
             OpenFileStream();
+            SaveProgress();
 
             SetStatus(DownloadStatus.Downloading);
             _sessionBytes = 0;
@@ -106,6 +127,7 @@ public sealed class DownloadEngine
         }
         finally
         {
+            SaveProgress();
             _speedWatch.Stop();
             _cts?.Dispose();
             _cts = null;
@@ -138,8 +160,7 @@ public sealed class DownloadEngine
 
             _item.TotalBytes = response.Content.Headers.ContentLength ?? 0;
             _item.ETag = response.Headers.ETag?.Tag;
-            if (response.Content.Headers.LastModified is { } lm)
-                _item.LastModified = lm.ToString("R");
+            _item.LastModified = response.Content.Headers.LastModified?.ToString("R");
 
             var acceptRanges = response.Headers.AcceptRanges;
             _item.SupportsResume = acceptRanges.Any(r =>
@@ -163,12 +184,16 @@ public sealed class DownloadEngine
             // Existing job: keep segments; optionally re-check that the resource still matches.
             if (_item.SupportsResume && _item.DownloadedBytes > 0)
             {
-                var stillValid = await ValidateRemoteAsync(token).ConfigureAwait(false);
+                var file = new FileInfo(_item.TempFilePath);
+                var stillValid = file.Exists && file.Length == _item.TotalBytes &&
+                    await ValidateRemoteAsync(token).ConfigureAwait(false);
                 if (!stillValid)
                 {
                     // Resource changed — restart cleanly.
                     ResetPartialData();
-                    InitSegments();
+                    _item.TotalBytes = 0;
+                    await ProbeAndPrepareAsync(token).ConfigureAwait(false);
+                    return;
                 }
             }
 
@@ -241,6 +266,8 @@ public sealed class DownloadEngine
             if (length is > 0 && _item.TotalBytes > 0 && length != _item.TotalBytes)
                 return false;
 
+            if (_item.LastModified != null && response.Content.Headers.LastModified is { } modified &&
+                modified.ToString("R") != _item.LastModified) return false;
             var etag = response.Headers.ETag?.Tag;
             if (!string.IsNullOrEmpty(_item.ETag) && !string.IsNullOrEmpty(etag) &&
                 !string.Equals(_item.ETag, etag, StringComparison.Ordinal))
@@ -438,6 +465,15 @@ public sealed class DownloadEngine
         await Task.WhenAll(tasks).ConfigureAwait(false);
     }
 
+    private void ValidateRange(HttpResponseMessage response, long from, long to)
+    {
+        var range = response.Content.Headers.ContentRange;
+        if (response.StatusCode != System.Net.HttpStatusCode.PartialContent ||
+            range?.From != from || range.To != to || range.Length != _item.TotalBytes ||
+            (_item.ETag != null && response.Headers.ETag is { } tag && tag.Tag != _item.ETag))
+            throw new IOException("伺服器回傳的檔案範圍或版本不符，已停止續傳。");
+    }
+
     private async Task DownloadSegmentAsync(DownloadSegment segment, CancellationToken token)
     {
         while (!segment.IsComplete)
@@ -453,20 +489,8 @@ public sealed class DownloadEngine
             using var response = await SharedHttp.SendAsync(
                 request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
 
-            if (response.StatusCode is not (
-                System.Net.HttpStatusCode.PartialContent or System.Net.HttpStatusCode.OK))
-            {
-                response.EnsureSuccessStatusCode();
-            }
-
-            // If server ignored Range and returned full body, fall back carefully.
-            if (response.StatusCode == System.Net.HttpStatusCode.OK &&
-                response.Content.Headers.ContentRange is null &&
-                from > 0)
-            {
-                throw new InvalidOperationException(
-                    "Server stopped supporting range requests; cannot resume multi-segment download.");
-            }
+            response.EnsureSuccessStatusCode();
+            ValidateRange(response, from, to);
 
             await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
             var buffer = new byte[1024 * 64];
@@ -480,12 +504,7 @@ public sealed class DownloadEngine
                 if (read == 0)
                     break;
 
-                var writePos = segment.Start + segment.Downloaded;
-                await WriteAtAsync(writePos, buffer, read, token).ConfigureAwait(false);
-
-                segment.Downloaded += read;
-                Interlocked.Add(ref _sessionBytes, read);
-                UpdateTotalsAndProgress();
+                await WriteAtAsync(segment, buffer, read, token).ConfigureAwait(false);
             }
 
             // If connection dropped mid-segment, loop continues and re-requests remaining range.
@@ -504,6 +523,7 @@ public sealed class DownloadEngine
             segment.Downloaded = _item.DownloadedBytes = 0;
             _fileStream?.SetLength(0);
         }
+        if (segment.IsComplete) return;
         var from = segment.Downloaded;
 
         using var request = new HttpRequestMessage(HttpMethod.Get, _item.Url);
@@ -513,19 +533,8 @@ public sealed class DownloadEngine
         using var response = await SharedHttp.SendAsync(
             request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
 
-        if (_item.SupportsResume && from > 0 &&
-            response.StatusCode == System.Net.HttpStatusCode.OK &&
-            response.Content.Headers.ContentRange is null)
-        {
-            // Server ignored Range — must restart from zero.
-            segment.Downloaded = 0;
-            _item.DownloadedBytes = 0;
-            from = 0;
-        }
-        else
-        {
-            response.EnsureSuccessStatusCode();
-        }
+        response.EnsureSuccessStatusCode();
+        if (from > 0) ValidateRange(response, from, segment.End);
 
         if (_item.TotalBytes <= 0 && response.Content.Headers.ContentLength is { } len)
         {
@@ -550,18 +559,16 @@ public sealed class DownloadEngine
             if (read == 0)
                 break;
 
-            var writePos = segment.Downloaded;
-            await WriteAtAsync(writePos, buffer, read, token).ConfigureAwait(false);
-            segment.Downloaded += read;
-            Interlocked.Add(ref _sessionBytes, read);
-            UpdateTotalsAndProgress();
+            await WriteAtAsync(segment, buffer, read, token).ConfigureAwait(false);
         }
 
         if (_item.TotalBytes <= 0)
             _item.TotalBytes = segment.Downloaded;
+        else if (segment.Downloaded != _item.TotalBytes)
+            throw new IOException("檔案長度不符，請重試。");
     }
 
-    private async Task WriteAtAsync(long position, byte[] buffer, int count, CancellationToken token)
+    private async Task WriteAtAsync(DownloadSegment segment, byte[] buffer, int count, CancellationToken token)
     {
         // Serialize writes to the shared temp file.
         var stream = _fileStream ?? throw new InvalidOperationException("File stream is not open.");
@@ -571,8 +578,12 @@ public sealed class DownloadEngine
         {
             lock (_writeLock)
             {
-                stream.Position = position;
+                stream.Position = segment.Start + segment.Downloaded;
                 stream.Write(buffer, 0, count);
+                segment.Downloaded += count;
+                _sessionBytes += count;
+                UpdateTotalsAndProgress();
+                if (Environment.TickCount64 - _lastSave >= 3000) SaveProgress();
             }
         }, token).ConfigureAwait(false);
     }

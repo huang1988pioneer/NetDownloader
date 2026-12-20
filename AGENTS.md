@@ -14,4 +14,4 @@
 
 - 保留專屬 App 圖標，主視窗、頁首、Windows 執行檔、macOS Finder 和 Dock 應使用同一設計。修改圖標後在 macOS 執行 `sh scripts/icons.sh`，一併提交產生的 PNG、ICO 和 ICNS。
 - 啟動只顯示一個主視窗，不開啟終端機、主控台或額外背景視窗。關閉主視窗後結束應用程式。
-- 在 macOS 執行 `sh scripts/mac.sh` 建置，使用 `open bin/NetDownloader.app` 啟動。避免重複開啟多個實例。
+- 在 macOS 執行 `sh scripts/mac.sh` 建置自含式單一執行檔並自動安裝至桌面，使用 `open ~/Desktop/NetDownloader.app` 啟動。避免重複開啟多個實例。

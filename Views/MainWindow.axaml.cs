@@ -23,11 +23,26 @@ public partial class MainWindow : Window
         Folder.Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
         Filter.SelectionChanged += (_, _) => Refresh();
         timer.Tick += (_, _) => Refresh();
-        timer.Start();
-        Closed += (_, _) =>
+        foreach (var item in ResumeStore.Load())
         {
-            timer.Stop();
+            var transfer = new Transfer(item);
+            transfers.Add(transfer);
+            Rows.Children.Add(transfer.Card);
+        }
+        Refresh();
+        timer.Start();
+        bool closing = false;
+        Closing += async (_, args) =>
+        {
+            if (transfers.All(t => t.Running.IsCompleted)) return;
+            args.Cancel = true;
+            if (closing) return;
+            closing = true;
+            IsEnabled = false;
             foreach (var transfer in transfers) transfer.Stop();
+            await Task.Yield();
+            await Task.WhenAll(transfers.Select(t => t.Running));
+            Close();
         };
     }
 
@@ -78,6 +93,7 @@ public partial class MainWindow : Window
             ConnectionCount = (int)Math.Clamp(Connections.Value ?? 4, 1, 16)
         };
         var transfer = new Transfer(item);
+        transfer.Save();
         transfers.Add(transfer);
         Rows.Children.Insert(0, transfer.Card);
         Filter.SelectedIndex = 0;
@@ -135,6 +151,9 @@ public partial class MainWindow : Window
             };
         }
 
+        public Task Running => running;
+        public void Save() => engine.SaveProgress();
+
         public void Start()
         {
             item.ErrorMessage = null;
@@ -157,6 +176,8 @@ public partial class MainWindow : Window
                 DownloadStatus.Connecting => (1, "連線中", "暫停"),
                 _ => (1, "下載中", "暫停")
             };
+            if (item.DownloadedBytes > 0 && category is 2 or 4)
+                button = item.SupportsResume && File.Exists(item.TempFilePath) ? "繼續" : "重新下載";
             Card.IsVisible = filter == 0 || filter == category;
             title.Text = string.IsNullOrEmpty(item.FileName) ? new Uri(item.Url).Host : item.FileName;
             ToolTip.SetTip(title, item.FinalFilePath);
@@ -167,7 +188,7 @@ public partial class MainWindow : Window
             detail.Foreground = item.ErrorMessage != null ? Brushes.Firebrick : Brushes.SlateGray;
             var total = item.TotalBytes > 0 ? $" / {Size(item.TotalBytes)}    {progress.Value:F0}%" : "";
             detail.Text = $"{label}    {Size(item.DownloadedBytes)}{total}" +
-                (category == 1 ? $"    {Size(Speed)}/s" : "") + "    " + item.ErrorMessage;
+                (category == 1 ? $"    {Size(Speed)}/s" : "") + "    " + item.ErrorMessage + engine.SaveError;
         }
     }
     private async Task<string> ReadClipboardTextAsync()
