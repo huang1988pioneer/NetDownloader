@@ -1,5 +1,5 @@
 <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
- x:Class="NetDownloader.Views.MainWindow" Title="NetDownloader" Width="940" Height="680"
+ x:Class="NetDownloader.Views.MainWindow" Icon="/Assets/App.png" Title="NetDownloader" Width="940" Height="680"
  MinWidth="710" MinHeight="580" Background="#F2F5FA" Foreground="#182940" FontSize="15">
  <Window.Styles>
   <Style Selector="Button"><Setter Property="CornerRadius" Value="8"/><Setter Property="Padding" Value="16,10"/><Setter Property="Background" Value="#E7EDF7"/></Style>
@@ -9,9 +9,7 @@
  <Grid RowDefinitions="Auto,Auto,Auto,*">
   <Border Background="#102441" Padding="30,22">
    <Grid ColumnDefinitions="Auto,*,Auto">
-    <Border Background="#346DFB" CornerRadius="12" Width="44" Height="44">
-     <Path Stroke="White" StrokeThickness="2.4" Data="M12 1 V16 M5 9 L12 16 L19 9 M2 16 V22 H22 V16" Width="24" Height="24" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-    </Border>
+    <Image Source="/Assets/App.png" Width="50" Height="50"/>
     <TextBlock Grid.Column="1" Foreground="White" FontSize="22" FontWeight="Bold" Margin="14,0" VerticalAlignment="Center" Text="NetDownloader"/>
     <StackPanel Grid.Column="2" HorizontalAlignment="Right">
      <TextBlock Foreground="#ADC3E4" FontSize="12" HorizontalAlignment="Right" Text="總下載速度"/>
